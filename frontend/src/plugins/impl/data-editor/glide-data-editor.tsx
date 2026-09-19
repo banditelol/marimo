@@ -17,6 +17,7 @@ import { CopyIcon, TrashIcon } from "lucide-react";
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -56,8 +57,36 @@ import {
   removeColumn,
   renameColumn,
 } from "./data-utils";
+import {
+  DEFAULT_WRAP_COLUMN_WIDTH,
+  type RoughRowHeights,
+  expandVisibleRowWindow,
+  getRowHeight,
+  getVisibleRowWindow,
+  measureRoughWrappedRowHeight,
+  type VisibleRowWindow,
+  type WrappedRowHeightStrategy,
+} from "./wrap-sizing";
 
-interface GlideDataEditorProps<T> {
+interface ResizeAnchorSession {
+  sessionId: number;
+  anchorRow: number;
+  sampleWindow: VisibleRowWindow;
+}
+
+interface ActiveRoughResize {
+  columnTitle: string;
+  sampledHeight: number;
+  sessionId: number;
+}
+
+interface PendingAnchorRestore {
+  anchorRow: number;
+  mode: "all" | "window";
+  sessionId: number;
+}
+
+interface GlideDataEditorProps<T extends Record<string, unknown>> {
   data: T[];
   setData: (data: T[] | ((prev: T[]) => T[])) => void;
   columnFields: FieldTypes;
@@ -70,9 +99,162 @@ interface GlideDataEditorProps<T> {
   onRenameColumn: (columnIdx: number, newName: string) => void;
   onDeleteColumn: (columnIdx: number) => void;
   onAddColumn: (columnIdx: number, newName: string) => void;
+  wrappedColumns?: string[];
+  wrappedRowHeightStrategy?: WrappedRowHeightStrategy;
+  editorRef?: React.RefObject<DataEditorRef | null>;
+  onVisibleRowWindowChange?: (visibleRowWindow: VisibleRowWindow) => void;
+  enableWrapSizingDebug?: boolean;
+  onWrapSizingDebugEvent?: (event: {
+    stage: string;
+    timestamp: number;
+    payload: Record<string, unknown>;
+  }) => void;
 }
 
-export const GlideDataEditor = <T,>({
+function logWrapSizing(
+  enabled: boolean,
+  stage: string,
+  payload: Record<string, unknown>,
+  onWrapSizingDebugEvent?: (event: {
+    stage: string;
+    timestamp: number;
+    payload: Record<string, unknown>;
+  }) => void,
+) {
+  const timestamp = Date.now();
+  onWrapSizingDebugEvent?.({
+    stage,
+    timestamp,
+    payload,
+  });
+
+  if (!enabled) {
+    return;
+  }
+
+  console.info("[data-editor-wrap]", {
+    stage,
+    timestamp,
+    ...payload,
+  });
+}
+
+function useVisibleRowWindow(
+  debugEnabled: boolean,
+  onWrapSizingDebugEvent: GlideDataEditorProps<Record<string, unknown>>["onWrapSizingDebugEvent"],
+  onVisibleRowWindowChange?: (visibleRowWindow: VisibleRowWindow) => void,
+) {
+  const visibleRowWindowRef = useRef<VisibleRowWindow>({ start: 0, end: 0 });
+
+  const onVisibleRegionChanged = useCallback(
+    (range: Rectangle) => {
+      const nextVisibleRowWindow = getVisibleRowWindow(range);
+      logWrapSizing(
+        debugEnabled,
+        "visible-region-changed",
+        {
+          range,
+          visibleRowWindow: nextVisibleRowWindow,
+        },
+        onWrapSizingDebugEvent,
+      );
+      visibleRowWindowRef.current = nextVisibleRowWindow;
+      onVisibleRowWindowChange?.(nextVisibleRowWindow);
+    },
+    [debugEnabled, onVisibleRowWindowChange, onWrapSizingDebugEvent],
+  );
+
+  return { onVisibleRegionChanged, visibleRowWindowRef };
+}
+
+function useResizeAnchorSession(
+  dataEditorRef: React.RefObject<DataEditorRef | null>,
+  debugEnabled: boolean,
+  onWrapSizingDebugEvent: GlideDataEditorProps<Record<string, unknown>>["onWrapSizingDebugEvent"],
+) {
+  const sessionRef = useRef<ResizeAnchorSession | undefined>(undefined);
+  const nextSessionIdRef = useRef(1);
+
+  const restoreRow = useCallback(
+    (sessionId: number, row: number, mode: "all" | "window") => {
+      if (sessionRef.current?.sessionId !== sessionId) {
+        logWrapSizing(
+          debugEnabled,
+          "restore-skipped",
+          {
+            activeSessionId: sessionRef.current?.sessionId,
+            mode,
+            row,
+            sessionId,
+          },
+          onWrapSizingDebugEvent,
+        );
+        return false;
+      }
+
+      logWrapSizing(
+        debugEnabled,
+        "restore-applied",
+        {
+          mode,
+          row,
+          sessionId,
+        },
+        onWrapSizingDebugEvent,
+      );
+      dataEditorRef.current?.scrollTo(0, row, "vertical", 0, 0, {
+        vAlign: "start",
+      });
+      return true;
+    },
+    [dataEditorRef, debugEnabled, onWrapSizingDebugEvent],
+  );
+
+  const startSession = useCallback(
+    (anchorRow: number, sampleWindow: VisibleRowWindow) => {
+      const session = sessionRef.current;
+      if (session !== undefined) {
+        return session;
+      }
+
+      const nextSession = {
+        sessionId: nextSessionIdRef.current++,
+        anchorRow,
+        sampleWindow,
+      } satisfies ResizeAnchorSession;
+      logWrapSizing(
+        debugEnabled,
+        "session-started",
+        nextSession,
+        onWrapSizingDebugEvent,
+      );
+      sessionRef.current = nextSession;
+      return nextSession;
+    },
+    [debugEnabled, onWrapSizingDebugEvent],
+  );
+
+  const finishSession = useCallback(() => {
+    logWrapSizing(
+      debugEnabled,
+      "session-finished",
+      {
+        sessionId: sessionRef.current?.sessionId,
+      },
+      onWrapSizingDebugEvent,
+    );
+    sessionRef.current = undefined;
+  }, [debugEnabled, onWrapSizingDebugEvent]);
+
+  return {
+    finishSession,
+    restoreRow,
+    sessionRef,
+    startSession,
+  };
+}
+
+export const GlideDataEditor = <T extends Record<string, unknown>,>({
   data,
   setData,
   columnFields,
@@ -85,9 +267,16 @@ export const GlideDataEditor = <T,>({
   onRenameColumn,
   onDeleteColumn,
   onAddColumn,
+  wrappedColumns = [],
+  wrappedRowHeightStrategy = "fixed",
+  editorRef,
+  onVisibleRowWindowChange,
+  enableWrapSizingDebug = false,
+  onWrapSizingDebugEvent,
 }: GlideDataEditorProps<T>) => {
   const { theme } = useTheme();
-  const dataEditorRef = useRef<DataEditorRef>(null);
+  const internalDataEditorRef = useRef<DataEditorRef>(null);
+  const dataEditorRef = editorRef ?? internalDataEditorRef;
 
   const [menu, setMenu] = useState<{ col: number; bounds: Rectangle }>();
   const [showSearch, setShowSearch] = useState<boolean>(false);
@@ -97,8 +286,155 @@ export const GlideDataEditor = <T,>({
   });
 
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>({});
+  const [roughRowHeights, setRoughRowHeights] = useState<RoughRowHeights>();
   const rerender = useNonce();
   const hasAppliedEdits = useRef(false);
+  const activeRoughResizeRef = useRef<ActiveRoughResize | undefined>(undefined);
+  const pendingAnchorRestoreRef = useRef<PendingAnchorRestore | undefined>(
+    undefined,
+  );
+
+  const wrappedColumnsSet = useMemo(() => new Set(wrappedColumns), [wrappedColumns]);
+  const usesRoughWrappedHeights =
+    wrappedRowHeightStrategy === "approxIncrementalRough" &&
+    wrappedColumnsSet.size > 0;
+
+  const { onVisibleRegionChanged, visibleRowWindowRef } = useVisibleRowWindow(
+    enableWrapSizingDebug,
+    onWrapSizingDebugEvent,
+    onVisibleRowWindowChange,
+  );
+  const {
+    finishSession,
+    restoreRow,
+    sessionRef,
+    startSession,
+  } = useResizeAnchorSession(
+    dataEditorRef,
+    enableWrapSizingDebug,
+    onWrapSizingDebugEvent,
+  );
+
+  useEffect(() => {
+    return () => {
+      activeRoughResizeRef.current = undefined;
+      pendingAnchorRestoreRef.current = undefined;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const pendingRestore = pendingAnchorRestoreRef.current;
+    if (pendingRestore === undefined) {
+      return;
+    }
+
+    const restored = restoreRow(
+      pendingRestore.sessionId,
+      pendingRestore.anchorRow,
+      pendingRestore.mode,
+    );
+    if (!restored) {
+      pendingAnchorRestoreRef.current = undefined;
+      return;
+    }
+
+    if (pendingRestore.mode === "window") {
+      pendingAnchorRestoreRef.current = undefined;
+      return;
+    }
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (sessionRef.current?.sessionId === pendingRestore.sessionId) {
+          logWrapSizing(
+            enableWrapSizingDebug,
+            "rough-settle-finished",
+            {
+              anchorRow: pendingRestore.anchorRow,
+              sessionId: pendingRestore.sessionId,
+            },
+            onWrapSizingDebugEvent,
+          );
+          finishSession();
+        }
+      });
+    });
+    pendingAnchorRestoreRef.current = undefined;
+  }, [
+    enableWrapSizingDebug,
+    finishSession,
+    onWrapSizingDebugEvent,
+    restoreRow,
+    roughRowHeights,
+    sessionRef,
+  ]);
+
+  const finishActiveRoughResize = useCallback(() => {
+    const activeResize = activeRoughResizeRef.current;
+    const activeSession = sessionRef.current;
+    if (activeResize === undefined || activeSession === undefined) {
+      logWrapSizing(
+        enableWrapSizingDebug,
+        "rough-settle-skipped",
+        {
+          hasActiveResize: activeResize !== undefined,
+          hasActiveSession: activeSession !== undefined,
+          reason: "missing-active-resize-or-session",
+        },
+        onWrapSizingDebugEvent,
+      );
+      return;
+    }
+
+    activeRoughResizeRef.current = undefined;
+    setRoughRowHeights({ mode: "all", height: activeResize.sampledHeight });
+    logWrapSizing(
+      enableWrapSizingDebug,
+      "rough-all-applied",
+      {
+        anchorRow: activeSession.anchorRow,
+        columnTitle: activeResize.columnTitle,
+        height: activeResize.sampledHeight,
+        sampleWindow: activeSession.sampleWindow,
+        sessionId: activeSession.sessionId,
+      },
+      onWrapSizingDebugEvent,
+    );
+
+    pendingAnchorRestoreRef.current = {
+      anchorRow: activeSession.anchorRow,
+      mode: "all",
+      sessionId: activeSession.sessionId,
+    };
+  }, [enableWrapSizingDebug, onWrapSizingDebugEvent, sessionRef]);
+
+  useEffect(() => {
+    const handlePointerRelease = () => {
+      if (activeRoughResizeRef.current === undefined) {
+        return;
+      }
+
+      logWrapSizing(
+        enableWrapSizingDebug,
+        "pointer-release-detected",
+        {
+          activeResize: activeRoughResizeRef.current,
+          sessionId: sessionRef.current?.sessionId,
+        },
+        onWrapSizingDebugEvent,
+      );
+      finishActiveRoughResize();
+    };
+
+    window.addEventListener("pointerup", handlePointerRelease);
+    window.addEventListener("mouseup", handlePointerRelease);
+    window.addEventListener("touchend", handlePointerRelease);
+    return () => {
+      window.removeEventListener("pointerup", handlePointerRelease);
+      window.removeEventListener("mouseup", handlePointerRelease);
+      window.removeEventListener("touchend", handlePointerRelease);
+    };
+  }, [enableWrapSizingDebug, finishActiveRoughResize, sessionRef]);
 
   const columns: ModifiedGridColumn[] = useMemo(() => {
     const columns: ModifiedGridColumn[] = [];
@@ -264,12 +600,13 @@ export const GlideDataEditor = <T,>({
       return {
         kind: GridCellKind.Text,
         allowOverlay: editable,
+        allowWrapping: wrappedColumnsSet.has(columns[col].title),
         readonly: !editable,
         displayData: String(dataItem),
         data: String(dataItem),
       };
     },
-    [columns, data, editableColumns],
+    [columns, data, editableColumns, wrappedColumnsSet],
   );
 
   const onCellEdited = useCallback(
@@ -298,12 +635,143 @@ export const GlideDataEditor = <T,>({
     [columns, onAddEdits, setData],
   );
 
-  const onColumnResize = useCallback((column: GridColumn, newSize: number) => {
-    setColumnWidths((prev) => ({
-      ...prev,
-      [column.title]: newSize,
-    }));
-  }, []);
+  const onColumnResize = useCallback(
+    (column: GridColumn, newSize: number) => {
+      const nextColumnWidths = {
+        ...columnWidths,
+        [column.title]: newSize,
+      };
+
+      logWrapSizing(
+        enableWrapSizingDebug,
+        "column-resize",
+        {
+          columnTitle: column.title,
+          isDragging: activeRoughResizeRef.current !== undefined,
+          newSize,
+          previousSize: columnWidths[column.title] ?? null,
+          usesRoughWrappedHeights,
+          visibleRowWindow: visibleRowWindowRef.current,
+        },
+        onWrapSizingDebugEvent,
+      );
+
+      setColumnWidths(nextColumnWidths);
+
+      if (!usesRoughWrappedHeights || !wrappedColumnsSet.has(column.title)) {
+        logWrapSizing(
+          enableWrapSizingDebug,
+          "column-resize-bypassed",
+          {
+            columnTitle: column.title,
+            isWrapped: wrappedColumnsSet.has(column.title),
+            usesRoughWrappedHeights,
+          },
+          onWrapSizingDebugEvent,
+        );
+        return;
+      }
+
+      const visibleRowWindow = visibleRowWindowRef.current;
+      const sampleWindow = expandVisibleRowWindow(visibleRowWindow, data.length);
+      const session = startSession(visibleRowWindow.start, sampleWindow);
+      const measurement = measureRoughWrappedRowHeight({
+        columns,
+        data,
+        getColumnWidth: (columnTitle) =>
+          nextColumnWidths[columnTitle] ?? DEFAULT_WRAP_COLUMN_WIDTH,
+        sampleWindow: session.sampleWindow,
+        wrappedColumns: wrappedColumnsSet,
+      });
+      const sampledHeight = measurement.sampledHeight;
+
+      logWrapSizing(
+        enableWrapSizingDebug,
+        "rough-measured",
+        {
+          anchorRow: session.anchorRow,
+          columnTitle: column.title,
+          dataLength: data.length,
+          measurement,
+          sampleWindow,
+          sessionId: session.sessionId,
+          visibleRowWindow,
+        },
+        onWrapSizingDebugEvent,
+      );
+
+      setRoughRowHeights({
+        mode: "window",
+        startRow: session.sampleWindow.start,
+        endRow: session.sampleWindow.end,
+        height: sampledHeight,
+      });
+      logWrapSizing(
+        enableWrapSizingDebug,
+        "rough-window-applied",
+        {
+          anchorRow: session.anchorRow,
+          endRow: session.sampleWindow.end,
+          height: sampledHeight,
+          sessionId: session.sessionId,
+          startRow: session.sampleWindow.start,
+        },
+        onWrapSizingDebugEvent,
+      );
+      activeRoughResizeRef.current = {
+        columnTitle: column.title,
+        sampledHeight,
+        sessionId: session.sessionId,
+      };
+      pendingAnchorRestoreRef.current = {
+        anchorRow: session.anchorRow,
+        mode: "window",
+        sessionId: session.sessionId,
+      };
+    },
+    [
+      columnWidths,
+      columns,
+      data,
+      enableWrapSizingDebug,
+      restoreRow,
+      startSession,
+      usesRoughWrappedHeights,
+      visibleRowWindowRef,
+      wrappedColumnsSet,
+    ],
+  );
+
+  const rowHeight = useCallback(
+    (row: number) => getRowHeight(row, data.length, roughRowHeights),
+    [data.length, roughRowHeights],
+  );
+
+  useEffect(() => {
+    if (usesRoughWrappedHeights) {
+      return;
+    }
+
+    activeRoughResizeRef.current = undefined;
+    finishSession();
+    setRoughRowHeights(undefined);
+    logWrapSizing(
+      enableWrapSizingDebug,
+      "rough-disabled",
+      {
+        wrappedColumnCount: wrappedColumnsSet.size,
+        wrappedRowHeightStrategy,
+      },
+      onWrapSizingDebugEvent,
+    );
+  }, [
+    enableWrapSizingDebug,
+    finishSession,
+    onWrapSizingDebugEvent,
+    wrappedColumnsSet.size,
+    wrappedRowHeightStrategy,
+    usesRoughWrappedHeights,
+  ]);
 
   // Only called when user edits a cell, not deletes
   const validateCell = useCallback(
@@ -639,7 +1107,9 @@ export const GlideDataEditor = <T,>({
           rowSelectionMode={"multi"}
           onCellEdited={onCellEdited}
           onColumnResize={onColumnResize}
+          onVisibleRegionChanged={onVisibleRegionChanged}
           onHeaderMenuClick={onHeaderMenuClick}
+          rowHeight={rowHeight}
           theme={getGlideTheme(theme)}
           trailingRowOptions={trailingRowOptions}
           onRowAppended={onRowAppend}

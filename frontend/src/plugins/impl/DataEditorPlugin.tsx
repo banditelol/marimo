@@ -82,7 +82,7 @@ interface Props extends Omit<
 }
 
 const LoadingDataEditor = (props: Props) => {
-  const [data, setData] = useState<unknown[]>([]);
+  const [data, setData] = useState<Record<string, unknown>[]>([]);
   const [columnFields, setColumnFields] = useState<FieldTypes>(new Map());
 
   // Load the data
@@ -103,7 +103,7 @@ const LoadingDataEditor = (props: Props) => {
           { handleBigIntAndNumberLike: true },
         );
 
-    setData(localData);
+    setData(localData as Record<string, unknown>[]);
     setColumnFields(
       toFieldTypes(props.fieldTypes ?? inferFieldTypes(localData)),
     );
