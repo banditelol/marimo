@@ -156,7 +156,19 @@ DTYPE_OPERATORS: dict[str, frozenset[Operator]] = {
         }
     ),
     "temporal": frozenset(
-        {"==", "!=", "<", ">", "<=", ">=", "is_null", "is_not_null", "between"}
+        {
+            "==",
+            "!=",
+            "<",
+            ">",
+            "<=",
+            ">=",
+            "is_null",
+            "is_not_null",
+            "in",
+            "not_in",
+            "between",
+        }
     ),
 }
 

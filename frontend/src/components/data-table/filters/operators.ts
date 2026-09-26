@@ -41,6 +41,7 @@ export const TEXT_OPS = [
 ] as const;
 export const DATETIME_OPS = [
   "between",
+  ...MEMBERSHIP_OPS,
   ...COMPARISON_OPS,
   ...NULLISH_OPS,
 ] as const;

@@ -39,6 +39,7 @@ type TextFilterOpts =
 type DateLikeFilterOpts =
   | { operator: ComparisonOp; value: Date }
   | BetweenRangeOpts<Date>
+  | MembershipOpts
   | NullishOpts;
 
 interface BooleanFilterOpts {

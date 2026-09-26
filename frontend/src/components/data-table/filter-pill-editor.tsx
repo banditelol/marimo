@@ -539,6 +539,9 @@ function toDraftValue(value: ColumnFilterValue): DraftValue {
     value.type === "time"
   ) {
     switch (value.operator) {
+      case "in":
+      case "not_in":
+        return { kind: "multi-values", values: [...value.values] };
       case "between":
         return { kind: "date-between", min: value.min, max: value.max };
       case "is_null":

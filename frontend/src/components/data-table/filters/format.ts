@@ -116,6 +116,15 @@ export function formatValue(
           operator: value.operator,
           value: format(value.value),
         };
+      case "in":
+      case "not_in":
+        return {
+          kind: "list",
+          operator: value.operator === "in" ? "is in" : "not in",
+          items: value.values
+            .map((v) => stringifyUnknownValue({ value: v }))
+            .toSorted((a, b) => a.localeCompare(b)),
+        };
     }
   }
   if (value.type === "boolean") {

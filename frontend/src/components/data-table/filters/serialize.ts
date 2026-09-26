@@ -152,6 +152,17 @@ export function filterToFilterCondition(
               negate: false,
             },
           ];
+        case "in":
+        case "not_in":
+          return [
+            {
+              column_id: columnId,
+              operator: filter.operator,
+              value: filter.values,
+              type: "condition",
+              negate: false,
+            },
+          ];
         default:
           assertNever(filter);
       }

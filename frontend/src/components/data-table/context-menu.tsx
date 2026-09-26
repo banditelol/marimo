@@ -114,7 +114,9 @@ export const CellContextMenu = <TData,>({
     const filter =
       type === "number"
         ? Filter.number({ operator, values: [rawValue] })
-        : Filter.text({ operator, values: [rawValue] });
+        : type === "text"
+          ? Filter.text({ operator, values: [rawValue] })
+          : Filter.date({ operator, values: [rawValue] });
     column.setFilterValue(filter);
   };
 
@@ -122,7 +124,7 @@ export const CellContextMenu = <TData,>({
     <ContextMenuContent>
       <ContextMenuItem onClick={handleCopyCell}>
         <CopyIcon className="mo-dropdown-icon h-3 w-3" />
-        Copy cell
+        Copy cell content
       </ContextMenuItem>
       {multipleSelectedCells && (
         <ContextMenuItem onClick={copySelectedCells}>
